@@ -1,6 +1,6 @@
 # Baseline correction
 
-Every trace (H2 and O2, liquid and gas phase) is corrected for a linear baseline before the maximum rate is determined. The baseline is fitted to a dark period, by default the one before irradiation, and extrapolated over the whole measurement. The operator can choose the window per sensor in the overview sheet (see [Operator-set window](#operator-set-window)). The code lives in [`general_processing_functions.py`](../src/pykes_o2_h2_app/data_parsing/general_processing_functions.py) (`processing_data` and the helpers above it).
+Every trace (H2 and O2, liquid and gas phase) is corrected for a linear baseline before the maximum rate is determined. The baseline is fitted to a dark period, by default the one before irradiation, and extrapolated over the whole measurement. The operator can choose the window per sensor in the overview sheet (see [Operator-set window](#operator-set-window)), or switch the correction off (see [Baseline model](#baseline-model)). The code lives in [`general_processing_functions.py`](../src/pykes_o2_h2_app/data_parsing/general_processing_functions.py) (`processing_data` and the helpers above it).
 
 ## Why
 
@@ -33,6 +33,21 @@ The automatic window does not suit every run, e.g. when the sensor is still reco
 
 In combined `H2+O2` experiments each trace uses the columns of its own sensor, so the H2 and O2 windows can differ. In gas-phase measurements a window right after the irradiation also contains gas that is still transferring into the headspace: H2 and O2 are produced in the liquid and keep moving into the gas phase for a while after the lamp is switched off. In AE-918 the gas-phase H2 kept rising at 3.6·10⁻⁴ µmol/s after irradiation (37 % of its maximum rate, visible in the time series `Amount (H2)`), and the O2 slope there (3.4·10⁻⁴ µmol/s) was larger than the leak before irradiation (2.4·10⁻⁴ µmol/s). A window after the irradiation therefore only measures the leak once this transfer has died down; otherwise the dark period before irradiation is the better choice.
 
+## Baseline model
+
+The correction can be switched off per sensor, e.g. to compare corrected and uncorrected rates or for runs without a usable dark period:
+
+| Sensor | Column | Values |
+| --- | --- | --- |
+| O2 (PyroScience) | `Pyroscience Baseline model` | `linear` or `none` |
+| H2 (Unisense) | `Unisense Baseline model` | `linear` or `none` |
+
+- An empty cell, or a missing column, means `linear`, the correction described above. Upper and lower case do not matter; any other value is an error.
+- With `none` no baseline is fitted or subtracted. No dark period is needed and the window columns are ignored. The time series `Baseline` is zero, the results table shows `Not corrected` as baseline check and `none` as baseline window, and baseline slope and curvature are not determined (NaN).
+- The model is stored as `processed_data/baseline_model`.
+
+Existing datasets can be switched without raw files: upload an overview sheet with the new value for the experiments concerned, then reprocess them with "Refresh metadata from the overview table" ticked. In AE-918 the O2 maximum rate is 3.65·10⁻⁴ µmol/s with `linear` (operator window 790–860 s) and 5.44·10⁻⁴ µmol/s with `none`.
+
 ## Curvature check
 
 The linear extrapolation is only valid if the leak is constant. The check fits the two halves of the baseline window separately and compares their slopes. The slope change, in % of the maximum rate, is reported as `Baseline check`: `OK` up to `baseline_curvature_limit` (10 %), `Check baseline` above. If spikes were removed from the window, their number is appended, e.g. `OK (-1.7 %, 1 spike point removed)`.
@@ -48,7 +63,8 @@ R² is not used on purpose: a flat baseline (no leak) has R² ≈ 0 because it c
 | Baseline slope | `processed_data/baseline_slope_umol_s` | results table `Baseline slope (umol/s)` |
 | Slope change in % of max. rate | `processed_data/baseline_curvature_percent` | part of `Baseline check` |
 | Verdict and removed spike points | `processed_data/baseline_check` | results table `Baseline check` |
-| Window used, e.g. `180-840 s (automatic)` | `processed_data/baseline_window` (numbers in `baseline_window_start_s`, `baseline_window_end_s`) | results table `Baseline window` |
+| Window used, e.g. `180-840 s (automatic)`, or `none` | `processed_data/baseline_window` (numbers in `baseline_window_start_s`, `baseline_window_end_s`) | results table `Baseline window` |
+| Baseline model, `linear` or `none` | `processed_data/baseline_model` | via `Baseline check` and `Baseline window` |
 
 Combined `H2+O2` experiments store the same values under `processed_data/H2/...` and `processed_data/O2/...`, shown as `Amount (H2)`, `Baseline (O2)`, `O2 baseline check`, `H2 baseline window` and so on. Plotting `Amount` together with `Baseline` shows how well the line follows the dark period and where it is extrapolated.
 
@@ -67,7 +83,7 @@ Real data with the default parameters (baseline slope in % of the uncorrected ma
 - In AE-915 the leak before irradiation (3.8·10⁻⁴ vol%/min) matches the slope after irradiation (3.7·10⁻⁴ vol%/min), and the corrected H2:O2 rate ratio is 2.11 instead of 1.55 uncorrected, close to the expected 2.
 - AE-914 keeps rising at the same slope after the lamp is off; its leak during irradiation is about a third faster than before. AE-902 (liquid) still accelerates at irradiation start, because the leaked O2 reaches the liquid only with a delay. Neither can be corrected reliably, and both are flagged.
 
-The tests in [`src/tests/test_baseline_correction.py`](../src/tests/test_baseline_correction.py) check on synthetic data that a known leak (plus a sensor settling transient) is removed from the rate, that a spike with undershoot in the dark period does not change the rate and is reported, that the curvature measure is exact for a parabola, that the check flags only curved baselines and that a too-short dark period is rejected. For the operator-set window they check that it avoids a disturbed part of the dark period, that it may follow the irradiation, that empty cells keep the automatic window, and that half-set windows, windows overlapping the irradiation and windows with too little logged data are rejected.
+The tests in [`src/tests/test_baseline_correction.py`](../src/tests/test_baseline_correction.py) check on synthetic data that a known leak (plus a sensor settling transient) is removed from the rate, that a spike with undershoot in the dark period does not change the rate and is reported, that the curvature measure is exact for a parabola, that the check flags only curved baselines and that a too-short dark period is rejected. For the operator-set window they check that it avoids a disturbed part of the dark period, that it may follow the irradiation, that empty cells keep the automatic window, and that half-set windows, windows overlapping the irradiation and windows with too little logged data are rejected. For the baseline model they check that `none` leaves the trace uncorrected (the rate then includes the leak) and needs no dark period, that empty cells mean `linear` regardless of upper and lower case, and that unknown models are rejected.
 
 ## Limitations
 

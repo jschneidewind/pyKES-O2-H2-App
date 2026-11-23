@@ -6,6 +6,7 @@ from pykes_o2_h2_app.data_parsing.general_processing_functions import (
     measure_baseline_curvature,
     check_baseline,
     get_baseline_window,
+    get_baseline_model,
 )
 from pykes_o2_h2_app.data_parsing.processing_functions_O2_liquid import processing_function_O2_liquid
 
@@ -223,3 +224,47 @@ def test_window_with_too_little_logged_data_is_rejected():
 def test_half_set_window_is_rejected():
     with pytest.raises(ValueError, match = 'Set both'):
         get_baseline_window(with_baseline_window(400, np.nan), 'Pyroscience')
+
+# -----------------------------------------------------------------------------
+# Baseline model
+# -----------------------------------------------------------------------------
+
+# Irradiation start that leaves no usable dark period for a linear baseline
+NO_DARK_PERIOD_IRRADIATION_START_S = 200
+
+def with_baseline_model(model) -> dict:
+    '''
+    Builds the overview row of the synthetic experiment with a baseline model.
+    '''
+
+    return {**build_metadata(), 'Pyroscience Baseline model': model}
+
+def test_model_none_leaves_the_trace_uncorrected():
+    processed_data_dict = processing_function_O2_liquid(simulate_raw_data(), with_baseline_model('none'))
+
+    # Without the correction the leak adds to the rate
+    assert processed_data_dict['max_rate_umol_s'] == pytest.approx(
+        convert_to_umol_s(PRODUCTION_RATE_UMOL_L_S + LEAKAGE_RATE_UMOL_L_S), rel = RATE_RELATIVE_TOLERANCE)
+    assert np.all(processed_data_dict['baseline_umol'] == 0)
+    assert np.isnan(processed_data_dict['baseline_slope_umol_s'])
+    assert processed_data_dict['baseline_check'] == 'Not corrected'
+    assert processed_data_dict['baseline_window'] == 'none'
+
+def test_model_none_needs_no_dark_period():
+    metadata_dict = {**build_metadata(), 'Pyroscience Irradiation start [s]': NO_DARK_PERIOD_IRRADIATION_START_S}
+
+    with pytest.raises(ValueError, match = 'dark period'):
+        processing_function_O2_liquid(simulate_raw_data(), metadata_dict)
+
+    processed_data_dict = processing_function_O2_liquid(simulate_raw_data(),
+                                                        {**metadata_dict, 'Pyroscience Baseline model': 'none'})
+    assert processed_data_dict['baseline_check'] == 'Not corrected'
+
+def test_empty_model_cell_is_linear_and_case_is_ignored():
+    assert get_baseline_model(build_metadata(), 'Pyroscience') == 'linear'
+    assert get_baseline_model(with_baseline_model(np.nan), 'Pyroscience') == 'linear'
+    assert get_baseline_model(with_baseline_model(' None '), 'Pyroscience') == 'none'
+
+def test_unknown_model_is_rejected():
+    with pytest.raises(ValueError, match = 'use one of linear, none'):
+        get_baseline_model(with_baseline_model('exponential'), 'Pyroscience')

@@ -28,6 +28,16 @@ BASELINE_WINDOW_COLUMNS = {
     'Unisense': ('Unisense Baseline start [s]', 'Unisense Baseline end [s]'),
 }
 
+# Overview columns choosing the baseline model per sensor: 'linear' fits the leakage
+# line and subtracts it, 'none' leaves the trace uncorrected. Empty cells, or missing
+# columns, keep 'linear'.
+BASELINE_MODEL_COLUMNS = {
+    'Pyroscience': 'Pyroscience Baseline model',
+    'Unisense': 'Unisense Baseline model',
+}
+BASELINE_MODELS = ('linear', 'none')
+DEFAULT_BASELINE_MODEL = 'linear'
+
 def metadata_retrival_function(experiment_name: str, 
                                overview_df):
     '''
@@ -317,6 +327,36 @@ def get_baseline_window(metadata_dict: dict, sensor: str) -> tuple | None:
 
     return Quantity(float(start), 's'), Quantity(float(end), 's')
 
+def get_baseline_model(metadata_dict: dict, sensor: str) -> str:
+    '''
+    Reads the baseline model of one sensor from the overview row.
+
+    Parameters
+    ----------
+    metadata_dict : dict
+        Metadata of the experiment, as returned by the metadata retrieval function.
+    sensor : str
+        'Pyroscience' (O2) or 'Unisense' (H2), selecting the column in BASELINE_MODEL_COLUMNS.
+
+    Returns
+    -------
+    baseline_model : str
+        'linear' or 'none'; an empty cell, or a missing column, gives 'linear'.
+    '''
+
+    column = BASELINE_MODEL_COLUMNS[sensor]
+    value = metadata_dict.get(column)
+
+    if is_empty_cell(value):
+        return DEFAULT_BASELINE_MODEL
+
+    baseline_model = str(value).strip().lower()
+    if baseline_model not in BASELINE_MODELS:
+        raise ValueError(f"'{column}' is {value!r}; use one of {', '.join(BASELINE_MODELS)}, "
+                         f"or leave it empty for {DEFAULT_BASELINE_MODEL}.")
+
+    return baseline_model
+
 def check_baseline_window(start_s: float,
                           end_s: float,
                           irradiation_start_s: float,
@@ -434,12 +474,14 @@ def processing_data(time: Quantity,
                     end: Quantity,
                     metadata_dict: dict,
                     electron_transfer_per_reaction: int,
-                    baseline_window: tuple | None = None) -> dict:
+                    baseline_window: tuple | None = None,
+                    baseline_model: str = DEFAULT_BASELINE_MODEL) -> dict:
     '''
     Processing the data and determining the max rate
 
-    A linear baseline fitted to a dark period (leakage) is subtracted before
-    the reaction window is cut out. Spikes are removed for the baseline fit only.
+    With the linear baseline model, a line fitted to a dark period (leakage) is
+    subtracted before the reaction window is cut out; spikes are removed for the
+    baseline fit only. With the model 'none' the trace stays uncorrected.
 
     Parameters
     ----------
@@ -458,6 +500,9 @@ def processing_data(time: Quantity,
     baseline_window : tuple of Quantity, optional
         Operator-set baseline window (start, end), as returned by get_baseline_window.
         None uses the automatic window before irradiation (determine_baseline_window).
+    baseline_model : str, optional
+        'linear' (default) or 'none', as returned by get_baseline_model. With 'none'
+        no baseline is fitted, so no dark period is needed and `baseline_window` is ignored.
 
     Returns
     -------
@@ -473,22 +518,29 @@ def processing_data(time: Quantity,
     time_s = time.unit['s']
     data_mol = data.unit['mol']
 
-    if baseline_window is None:
-        baseline_start_s, baseline_end_s = determine_baseline_window(start.unit['s'])
-        baseline_window_source = 'automatic'
-    else:
-        baseline_start_s, baseline_end_s = check_baseline_window(baseline_window[0].unit['s'],
-                                                                 baseline_window[1].unit['s'],
-                                                                 start.unit['s'],
-                                                                 end.unit['s'],
-                                                                 time_s)
-        baseline_window_source = 'operator'
+    if baseline_model not in BASELINE_MODELS:
+        raise ValueError(f"Baseline model must be one of {', '.join(BASELINE_MODELS)}, not {baseline_model!r}.")
 
-    data_despiked_mol, is_spike = remove_spikes(data_mol)
-    baseline_spike_count = np.count_nonzero(is_spike[(time_s >= baseline_start_s) & (time_s < baseline_end_s)])
-    baseline_slope, baseline_intercept = fit_line(time_s, data_despiked_mol, baseline_start_s, baseline_end_s)
-    baseline_mol = baseline_slope * time_s + baseline_intercept
-    baseline_curvature = measure_baseline_curvature(time_s, data_despiked_mol, baseline_start_s, baseline_end_s)
+    if baseline_model == 'none':
+        # The trace stays uncorrected, so no dark period is needed and no window is used
+        baseline_mol = np.zeros_like(data_mol)
+    else:
+        if baseline_window is None:
+            baseline_start_s, baseline_end_s = determine_baseline_window(start.unit['s'])
+            baseline_window_source = 'automatic'
+        else:
+            baseline_start_s, baseline_end_s = check_baseline_window(baseline_window[0].unit['s'],
+                                                                     baseline_window[1].unit['s'],
+                                                                     start.unit['s'],
+                                                                     end.unit['s'],
+                                                                     time_s)
+            baseline_window_source = 'operator'
+
+        data_despiked_mol, is_spike = remove_spikes(data_mol)
+        baseline_spike_count = np.count_nonzero(is_spike[(time_s >= baseline_start_s) & (time_s < baseline_end_s)])
+        baseline_slope, baseline_intercept = fit_line(time_s, data_despiked_mol, baseline_start_s, baseline_end_s)
+        baseline_mol = baseline_slope * time_s + baseline_intercept
+        baseline_curvature = measure_baseline_curvature(time_s, data_despiked_mol, baseline_start_s, baseline_end_s)
 
     time_reaction, data_reaction = offset_correction(time_s,
                                                      data_mol - baseline_mol,
@@ -515,7 +567,22 @@ def processing_data(time: Quantity,
                                         / catalyst_mass.unit['g'], 
                                         'umol/g/h')
 
-    baseline_curvature_percent = Quantity(baseline_curvature / result.max_rate.unit['mol/s'], '-').unit['%']
+    if baseline_model == 'none':
+        # Nothing was fitted, so slope, curvature and window are not determined
+        baseline_results = {'baseline_slope_umol_s': np.nan,
+                            'baseline_curvature_percent': np.nan,
+                            'baseline_check': 'Not corrected',
+                            'baseline_window_start_s': np.nan,
+                            'baseline_window_end_s': np.nan,
+                            'baseline_window': 'none'}
+    else:
+        baseline_curvature_percent = Quantity(baseline_curvature / result.max_rate.unit['mol/s'], '-').unit['%']
+        baseline_results = {'baseline_slope_umol_s': Quantity(baseline_slope, 'mol/s').unit['umol/s'],
+                            'baseline_curvature_percent': baseline_curvature_percent,
+                            'baseline_check': check_baseline(baseline_curvature_percent, baseline_spike_count),
+                            'baseline_window_start_s': float(baseline_start_s),
+                            'baseline_window_end_s': float(baseline_end_s),
+                            'baseline_window': f"{baseline_start_s:g}-{baseline_end_s:g} s ({baseline_window_source})"}
 
     processed_data_dict = {'time_reaction_s': time_reaction_quantity.unit['s'],
                            'time_unit': 's',
@@ -539,15 +606,11 @@ def processing_data(time: Quantity,
                            'mass_normalized_activity_unit': 'umol/g/h',
                            'data_umol': data.unit['umol'],
                            'baseline_umol': Quantity(baseline_mol, 'mol').unit['umol'],
-                           'baseline_slope_umol_s': Quantity(baseline_slope, 'mol/s').unit['umol/s'],
+                           'baseline_model': baseline_model,
+                           **baseline_results,
                            'baseline_slope_unit': 'umol/s',
-                           'baseline_curvature_percent': baseline_curvature_percent,
                            'baseline_curvature_unit': '%',
-                           'baseline_check': check_baseline(baseline_curvature_percent, baseline_spike_count),
-                           'baseline_window_start_s': float(baseline_start_s),
-                           'baseline_window_end_s': float(baseline_end_s),
                            'baseline_window_unit': 's',
-                           'baseline_window': f"{baseline_start_s:g}-{baseline_end_s:g} s ({baseline_window_source})",
                            }
 
     return processed_data_dict
